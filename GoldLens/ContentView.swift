@@ -2,14 +2,23 @@ import Charts
 import ActivityKit
 import Combine
 import Foundation
+import Security
 import SwiftUI
 import UIKit
 import UserNotifications
 import WidgetKit
 
 struct ContentView: View {
-    @AppStorage("notificationsEnabled") private var notificationsEnabled = false
+    @AppStorage("notificationsEnabled") private var notificationsEnabled = true
     @AppStorage("alertThreshold") private var alertThreshold = 1.5
+    @AppStorage("alertCooldownMinutes") private var alertCooldownMinutes = 20
+    @AppStorage("alertGold") private var alertGold = true
+    @AppStorage("alertDollar") private var alertDollar = true
+    @AppStorage("alertEuro") private var alertEuro = false
+    @AppStorage("alertSilver") private var alertSilver = false
+    @AppStorage("alertRangeBreak") private var alertRangeBreak = false
+    @AppStorage("timeSensitiveAlerts") private var timeSensitiveAlerts = false
+    @AppStorage("liveActivityEnabled") private var liveActivityEnabled = true
     @AppStorage("marketRefreshMinutes") private var marketRefreshMinutes = 5
     @AppStorage("marketRateMode") private var marketRateMode = MarketRateMode.live.rawValue
     @AppStorage("appLanguage") private var appLanguage = AppLanguage.persian.rawValue
@@ -23,8 +32,16 @@ struct ContentView: View {
             MarketDashboardView(
                 notificationsEnabled: $notificationsEnabled,
                 alertThreshold: $alertThreshold,
+                alertCooldownMinutes: $alertCooldownMinutes,
+                alertGold: $alertGold,
+                alertDollar: $alertDollar,
+                alertEuro: $alertEuro,
+                alertSilver: $alertSilver,
+                alertRangeBreak: $alertRangeBreak,
+                timeSensitiveAlerts: $timeSensitiveAlerts,
                 refreshMinutes: $marketRefreshMinutes,
                 rateMode: $marketRateMode,
+                liveActivityEnabled: $liveActivityEnabled,
                 isRunningInPreview: isRunningInPreview,
                 selectedAsset: $selectedAsset,
                 marketStore: marketStore
@@ -40,10 +57,11 @@ struct ContentView: View {
                 notificationsEnabled: $notificationsEnabled,
                 alertThreshold: $alertThreshold,
                 refreshMinutes: $marketRefreshMinutes,
-                rateMode: $marketRateMode
+                rateMode: $marketRateMode,
+                liveActivity: $liveActivityEnabled
             )
-                .tabItem { Label(appText("تنظیمات", "Settings"), systemImage: "gearshape.fill") }
-                .tag(AppTab.settings)
+            .tabItem { Label(appText("تنظیمات", "Settings"), systemImage: "gearshape.fill") }
+            .tag(AppTab.settings)
         }
         .tint(.indigo)
         // UIKit's Form caches semantic layout direction. Recreate the tab hierarchy
@@ -51,8 +69,16 @@ struct ContentView: View {
         .id(appLanguage)
         .environment(\.layoutDirection, language.layoutDirection)
         .environment(\.locale, language.locale)
-        .onChange(of: appLanguage) { _, _ in marketStore.resetEventsForCurrentLanguage() }
+        .onAppear(perform: handleAppAppearance)
+        .onChange(of: appLanguage) { _, _ in
+            marketStore.resetEventsForCurrentLanguage()
+            syncWidgetLanguage()
+        }
         .onOpenURL(perform: openDeepLink)
+        .onReceive(NotificationCenter.default.publisher(for: .goldLensQuickAction)) { notification in
+            guard let action = notification.object as? GoldLensQuickAction else { return }
+            applyQuickAction(action)
+        }
     }
 
     private var language: AppLanguage { AppLanguage(rawValue: appLanguage) ?? .persian }
@@ -60,8 +86,36 @@ struct ContentView: View {
     private func openDeepLink(_ url: URL) {
         guard url.scheme == "goldlens" else { return }
         selectedTab = .market
-        if url.path.lowercased().contains("dollar") { selectedAsset = .dollar }
-        if url.path.lowercased().contains("gold") { selectedAsset = .gold }
+        let path = url.path.lowercased()
+        if path.contains("dollar") || path.contains("usd") { selectedAsset = .dollar }
+        if path.contains("gold") { selectedAsset = .gold }
+        if path.contains("euro") || path.contains("eur") { selectedAsset = .euro }
+        if path.contains("silver") { selectedAsset = .silver }
+    }
+
+    private func syncWidgetLanguage() {
+        SharedWidgetPreferences.saveLanguage(appLanguage)
+        WidgetCenter.shared.reloadAllTimelines()
+        GoldLensQuickActions.configure(language: language)
+    }
+
+    private func handleAppAppearance() {
+        syncWidgetLanguage()
+        // Make sure the delegate is installed (so banners show in the foreground)
+        // and ask for permission once if alerts are on.
+        _ = NotificationManager.shared
+        if notificationsEnabled {
+            Task { await NotificationManager.shared.requestAuthorization() }
+        }
+        if let action = GoldLensQuickActions.consumePendingAction() {
+            applyQuickAction(action)
+        }
+    }
+
+    private func applyQuickAction(_ action: GoldLensQuickAction) {
+        selectedTab = action == .portfolio ? .portfolio : .market
+        if action == .gold { selectedAsset = .gold }
+        if action == .dollar { selectedAsset = .dollar }
     }
 }
 
@@ -70,8 +124,16 @@ private enum AppTab: Hashable { case market, portfolio, settings }
 private struct MarketDashboardView: View {
     @Binding var notificationsEnabled: Bool
     @Binding var alertThreshold: Double
+    @Binding var alertCooldownMinutes: Int
+    @Binding var alertGold: Bool
+    @Binding var alertDollar: Bool
+    @Binding var alertEuro: Bool
+    @Binding var alertSilver: Bool
+    @Binding var alertRangeBreak: Bool
+    @Binding var timeSensitiveAlerts: Bool
     @Binding var refreshMinutes: Int
     @Binding var rateMode: String
+    @Binding var liveActivityEnabled: Bool
     let isRunningInPreview: Bool
     @Binding var selectedAsset: MarketAsset
     @State private var selectedRange: ChartRange = .week
@@ -80,6 +142,12 @@ private struct MarketDashboardView: View {
     @ObservedObject var marketStore: MarketStore
 
     private var asset: MarketSnapshot { marketStore.snapshot(for: selectedAsset) }
+
+    /// Before the first successful download (and with no saved rates) the screen would
+    /// show built-in demo numbers. Redact them instead of presenting them as real prices.
+    private var isAwaitingFirstData: Bool {
+        !marketStore.hasLiveData && marketStore.connectionMessage == nil
+    }
 
     var body: some View {
         NavigationStack {
@@ -91,10 +159,13 @@ private struct MarketDashboardView: View {
                         connectionNotice(connectionMessage)
                     }
                     assetPicker
-                    priceCard
-                    chartSection
-                    signalsSection
-                    analysisCard
+                    Group {
+                        priceCard
+                        chartSection
+                        signalsSection
+                        analysisCard
+                    }
+                    .redacted(reason: isAwaitingFirstData ? .placeholder : [])
                     alertsCard
                     latestAlerts
                     disclaimer
@@ -106,24 +177,38 @@ private struct MarketDashboardView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button(action: refresh) { Image(systemName: "arrow.clockwise").fontWeight(.semibold) }
+                    Button(action: refresh) {
+                        Image(systemName: marketStore.isRefreshing ? "arrow.triangle.2.circlepath" : "arrow.clockwise")
+                            .symbolEffect(.rotate, isActive: marketStore.isRefreshing)
+                    }
+                    .accessibilityLabel(appText("به‌روزرسانی نرخ‌ها", "Refresh rates"))
                     .disabled(marketStore.isRefreshing)
-                    .accessibilityLabel(appText("به‌روزرسانی قیمت‌ها", "Refresh prices"))
                 }
+            }
+            .refreshable {
+                await refreshMarket()
             }
         }
         .sheet(isPresented: $showAlertSheet) {
             AlertSettingsView(
                 assetName: selectedAsset.displayName,
                 isEnabled: $notificationsEnabled,
-                threshold: $alertThreshold
+                threshold: $alertThreshold,
+                cooldownMinutes: $alertCooldownMinutes,
+                alertGold: $alertGold,
+                alertDollar: $alertDollar,
+                alertEuro: $alertEuro,
+                alertSilver: $alertSilver,
+                alertRangeBreak: $alertRangeBreak,
+                timeSensitiveAlerts: $timeSensitiveAlerts
             )
-            .presentationDetents([.medium])
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showAllEvents) {
             EventHistoryView(events: marketStore.events)
         }
-        .task(id: "\(refreshMinutes)-\(rateMode)-\(notificationsEnabled)-\(alertThreshold)") {
+        // Only the polling interval / source restart the loop; alert settings are read at refresh time.
+        .task(id: "\(refreshMinutes)-\(rateMode)") {
             guard !isRunningInPreview else { return }
             while !Task.isCancelled {
                 await refreshMarket()
@@ -134,7 +219,7 @@ private struct MarketDashboardView: View {
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(appText("نبض بازار", "Market pulse"))
+            Text(appText("بازار آزاد", "Free Market"))
                 .font(.largeTitle.bold())
             Text(appText("طلا و دلار را هوشمندانه دنبال کن", "Track gold and USD with clarity"))
                 .foregroundStyle(.secondary)
@@ -146,10 +231,19 @@ private struct MarketDashboardView: View {
     }
 
     private var marketStatus: some View {
-        HStack(spacing: 8) {
-            Image(systemName: marketStore.isRefreshing ? "arrow.triangle.2.circlepath" : marketStore.connectionMessage == nil ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                .foregroundStyle(marketStore.isRefreshing ? .blue : marketStore.connectionMessage == nil ? .green : .orange)
-            Text(marketStore.isRefreshing ? appText("در حال به‌روزرسانی", "Refreshing") : marketStore.connectionMessage == nil ? appText("نرخ زنده دریافت شد", "Live rates received") : appText("اطلاعات بازار در دسترس نیست", "Market data unavailable"))
+        let isLoading = marketStore.isRefreshing
+        let hasProblem = marketStore.connectionMessage != nil
+        let waiting = !marketStore.hasLiveData && !hasProblem
+        let icon = isLoading ? "arrow.triangle.2.circlepath" : hasProblem ? "exclamationmark.triangle.fill" : waiting ? "clock" : "checkmark.circle.fill"
+        let color: Color = isLoading ? .blue : hasProblem ? .orange : waiting ? .secondary : .green
+        let text = isLoading
+            ? appText("در حال به‌روزرسانی", "Refreshing")
+            : hasProblem
+                ? appText("اطلاعات بازار در دسترس نیست", "Market data unavailable")
+                : waiting ? appText("در انتظار دریافت نرخ", "Waiting for rates") : appText("نرخ زنده دریافت شد", "Live rates received")
+        return HStack(spacing: 8) {
+            Image(systemName: icon).foregroundStyle(color)
+            Text(text)
             Spacer()
             Text(marketStore.sourceTitle)
                 .foregroundStyle(.secondary)
@@ -157,13 +251,13 @@ private struct MarketDashboardView: View {
         .font(.caption.bold())
         .padding(.horizontal, 13)
         .padding(.vertical, 9)
-        .background(.green.opacity(0.10), in: Capsule())
+        .background(color.opacity(0.10), in: Capsule())
     }
 
     private var assetPicker: some View {
         Picker(appText("دارایی", "Asset"), selection: $selectedAsset) {
             ForEach(MarketAsset.allCases) { market in
-                Label(market.title, systemImage: market.snapshot.icon).tag(market)
+                Text(market.title).tag(market)
             }
         }
         .pickerStyle(.segmented)
@@ -199,6 +293,8 @@ private struct MarketDashboardView: View {
         .background(asset.tint.gradient, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
     }
 
+    private var chartPoints: [PricePoint] { asset.history(for: selectedRange) }
+
     private var chartSection: some View {
         VStack(alignment: .leading, spacing: 15) {
             HStack {
@@ -208,24 +304,34 @@ private struct MarketDashboardView: View {
                     ForEach(ChartRange.allCases) { range in Text(range.title).tag(range) }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 180)
+                .frame(width: 200)
             }
-            Chart(asset.history(for: selectedRange)) { point in
-                AreaMark(x: .value("زمان", point.label), y: .value("قیمت", point.value))
+            Chart(chartPoints) { point in
+                AreaMark(x: .value("Day", point.date, unit: .day), y: .value("Price", point.value))
                     .foregroundStyle(asset.tint.opacity(0.16).gradient)
-                LineMark(x: .value("زمان", point.label), y: .value("قیمت", point.value))
+                LineMark(x: .value("Day", point.date, unit: .day), y: .value("Price", point.value))
                     .interpolationMethod(.catmullRom)
                     .foregroundStyle(asset.tint)
                     .lineStyle(StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
-                if point.id == asset.history(for: selectedRange).last?.id {
-                    PointMark(x: .value("زمان", point.label), y: .value("قیمت", point.value))
+                if point.id == chartPoints.last?.id {
+                    PointMark(x: .value("Day", point.date, unit: .day), y: .value("Price", point.value))
                         .foregroundStyle(asset.tint)
                         .symbolSize(65)
                 }
             }
+            .chartYScale(domain: .automatic(includesZero: false))
             .chartYAxis { AxisMarks(position: .leading) }
+            .chartXAxis {
+                AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                    AxisGridLine()
+                    AxisValueLabel(format: .dateTime.month(.abbreviated).day())
+                }
+            }
             .chartXScale(range: .plotDimension(startPadding: 8, endPadding: 8))
             .frame(height: 210)
+            if let unit = asset.chartUnitNote {
+                Text(unit).font(.caption2).foregroundStyle(.tertiary)
+            }
         }
         .padding(18)
         .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
@@ -237,7 +343,7 @@ private struct MarketDashboardView: View {
             HStack(spacing: 10) {
                 SignalTile(title: appText("روند ۷روزه", "7-day trend"), value: technicalAnalysis.trendLabel, icon: "waveform.path.ecg", tint: technicalAnalysis.tint)
                 SignalTile(title: appText("نوسان", "Volatility"), value: technicalAnalysis.volatilityText, icon: "bolt.fill", tint: .orange)
-                SignalTile(title: appText("حمایت ۱۴روزه", "14-day support"), value: technicalAnalysis.supportText(divisor: asset.chartDivisor), icon: "arrow.down.to.line", tint: .blue)
+                SignalTile(title: appText("کمترین قیمت ۱۴ روز", "14-day low"), value: technicalAnalysis.supportText(divisor: asset.chartDivisor), icon: "arrow.down.to.line", tint: .blue)
             }
         }
     }
@@ -255,12 +361,17 @@ private struct MarketDashboardView: View {
             }
             HStack(spacing: 16) {
                 ConfidenceRing(value: technicalAnalysis.rsi ?? 50, tint: technicalAnalysis.tint)
-                Text(technicalAnalysis.summary)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(technicalAnalysis.summary)
+                    Text(technicalAnalysis.rsiExplanation)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
             }
-            Label(appText("برآورد الگوریتمی است، نه توصیهٔ خرید یا فروش.", "An algorithmic estimate, not investment advice."), systemImage: "info.circle")
+            Label(appText("این بخش گذشتهٔ بازار را توضیح می‌دهد؛ پیش‌بینی یا پیشنهاد خرید و فروش نیست.", "This describes past market data; it is not a forecast or buying/selling advice."), systemImage: "info.circle")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
@@ -276,11 +387,13 @@ private struct MarketDashboardView: View {
                     .frame(width: 42, height: 42).background(.orange.opacity(0.12), in: Circle())
                 VStack(alignment: .leading, spacing: 4) {
                     Text(appText("هشدار نوسان قیمت", "Price movement alert")).font(.headline).foregroundStyle(.primary)
-                    Text(notificationsEnabled ? appText("تغییر بیش از \(alertThreshold.formatted(.number.precision(.fractionLength(1))))٪ را اطلاع بده", "Notify on moves above \(alertThreshold.formatted(.number.precision(.fractionLength(1))))%") : appText("هشدارها غیرفعال هستند", "Alerts are off"))
+                    Text(notificationsEnabled
+                         ? appText("تغییر بیش از \(MarketNumberFormatter.decimal(alertThreshold))٪، حداکثر هر \(alertCooldownMinutes) دقیقه", "Moves above \(MarketNumberFormatter.decimal(alertThreshold))%, at most every \(alertCooldownMinutes) minutes")
+                         : appText("هشدارها غیرفعال هستند", "Alerts are off"))
                         .font(.subheadline).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Image(systemName: "chevron.left").font(.caption.bold()).foregroundStyle(.tertiary)
+                Image(systemName: "chevron.forward").font(.caption.bold()).foregroundStyle(.tertiary)
             }
             .padding(16).background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         }
@@ -294,17 +407,25 @@ private struct MarketDashboardView: View {
                 Spacer()
                 Button(appText("مشاهده همه", "View all")) { showAllEvents = true }
                     .font(.caption).foregroundStyle(.indigo)
+                    .disabled(marketStore.events.isEmpty)
             }
-            ForEach(marketStore.events) { event in
-                HStack(spacing: 11) {
-                    Image(systemName: event.icon).foregroundStyle(event.tint).frame(width: 24)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(event.title).font(.subheadline.weight(.medium))
-                        Text(event.time).font(.caption).foregroundStyle(.secondary)
+            if marketStore.events.isEmpty {
+                Label(appText("هنوز رویداد واقعی ثبت نشده است.", "No live events have been recorded yet."), systemImage: "clock")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 6)
+            } else {
+                ForEach(marketStore.events) { event in
+                    HStack(spacing: 11) {
+                        Image(systemName: event.icon).foregroundStyle(event.tint).frame(width: 24)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(event.title).font(.subheadline.weight(.medium))
+                            Text(event.date, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
                     }
-                    Spacer()
+                    .padding(.vertical, 4)
                 }
-                .padding(.vertical, 4)
             }
         }
         .padding(18)
@@ -324,15 +445,32 @@ private struct MarketDashboardView: View {
 
     private func refreshMarket() async {
         await marketStore.refresh(
-            notificationsEnabled: notificationsEnabled,
+            rateMode: MarketRateMode(rawValue: rateMode) ?? .live,
+            alerts: alertPreferences
+        )
+    }
+
+    private var alertPreferences: AlertPreferences {
+        var assets: Set<MarketAsset> = []
+        if alertGold { assets.insert(.gold) }
+        if alertDollar { assets.insert(.dollar) }
+        if alertEuro { assets.insert(.euro) }
+        if alertSilver { assets.insert(.silver) }
+        return AlertPreferences(
+            enabled: notificationsEnabled,
             threshold: alertThreshold,
-            rateMode: MarketRateMode(rawValue: rateMode) ?? .live
+            cooldownMinutes: alertCooldownMinutes,
+            assets: assets,
+            rangeBreak: alertRangeBreak,
+            timeSensitive: timeSensitiveAlerts,
+            liveActivity: liveActivityEnabled
         )
     }
 
     private var technicalAnalysis: MarketTechnicalAnalysis {
         MarketTechnicalAnalysis(series: asset.series, chartDivisor: asset.chartDivisor)
     }
+
 
     private func connectionNotice(_ message: String) -> some View {
         Label(message, systemImage: "wifi.exclamationmark")
@@ -360,7 +498,7 @@ private struct PortfolioView: View {
                 Section(appText("ارزش دارایی", "Portfolio value")) {
                     VStack(alignment: .leading, spacing: 7) {
                         Text(appText("مجموع تقریبی", "Estimated total")).font(.subheadline).foregroundStyle(.secondary)
-                        Text(totalValue.formatted(.number.grouping(.automatic)) + appText(" تومان", " toman"))
+                        Text(MarketNumberFormatter.toman(totalValue) + appText(" تومان", " toman"))
                             .font(.title.bold()).foregroundStyle(.indigo)
                     }
                     .padding(.vertical, 6)
@@ -404,6 +542,7 @@ private struct SettingsView: View {
     @Binding var alertThreshold: Double
     @Binding var refreshMinutes: Int
     @Binding var rateMode: String
+    @Binding var liveActivity: Bool
     @AppStorage("appLanguage") private var appLanguage = AppLanguage.persian.rawValue
     @State private var notificationTestStatus: String?
 
@@ -446,6 +585,7 @@ private struct SettingsView: View {
                         Text(appText("۱۵ دقیقه", "15 minutes")).tag(15)
                         Text(appText("۳۰ دقیقه", "30 minutes")).tag(30)
                     }
+                    Toggle(appText("Live Activity قیمت طلا", "Gold price Live Activity"), isOn: $liveActivity)
                     LabeledContent(appText("نوع نرخ", "Rate type"), value: appText("بازار آزاد", "Open market"))
                     Text(appText("هر دو حالت از TGJU استفاده می‌کنند: «زنده» نرخ لحظه‌ای را با تاریخچهٔ روزانه تطبیق می‌دهد و «تاریخچهٔ تأییدشده» فقط دادهٔ روزانه را نمایش می‌دهد.", "Both options use TGJU: Live validates a current quote with daily history, while Verified history uses only daily market data."))
                         .font(.footnote).foregroundStyle(.secondary)
@@ -491,18 +631,28 @@ private struct EventHistoryView: View {
 
     var body: some View {
         NavigationStack {
-            List(events) { event in
-                Label {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(event.title)
-                        Text(event.time).font(.caption).foregroundStyle(.secondary)
+            Group {
+                if events.isEmpty {
+                    ContentUnavailableView(
+                        appText("رویدادی ثبت نشده", "No events yet"),
+                        systemImage: "clock",
+                        description: Text(appText("بعد از تغییر واقعی نرخ، رویدادها اینجا نمایش داده می‌شوند.", "Events appear here after a real market-rate change."))
+                    )
+                } else {
+                    List(events) { event in
+                        Label {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(event.title)
+                                Text(event.date, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: event.icon).foregroundStyle(event.tint)
+                        }
                     }
-                } icon: {
-                    Image(systemName: event.icon).foregroundStyle(event.tint)
                 }
             }
             .navigationTitle(appText("همهٔ رویدادها", "All events"))
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(appText("انجام شد", "Done")) { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(appText("بستن", "Close")) } }
         }
     }
 }
@@ -514,7 +664,9 @@ private struct ConfidenceRing: View {
         ZStack {
             Circle().stroke(.quaternary, lineWidth: 8)
             Circle().trim(from: 0, to: value / 100).stroke(tint, style: StrokeStyle(lineWidth: 8, lineCap: .round)).rotationEffect(.degrees(-90))
-            Text("\(Int(value))٪").font(.caption.bold())
+            Text("RSI\n\(MarketNumberFormatter.decimal(value, digits: 0))")
+                .font(.caption2.bold())
+                .multilineTextAlignment(.center)
         }
         .frame(width: 58, height: 58)
     }
@@ -528,7 +680,12 @@ private struct PortfolioRow: View {
     var portion: Double { total == 0 ? 0 : value / total }
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack { Text(title); Spacer(); Text("\(Int(portion * 100))٪").foregroundStyle(.secondary) }
+            HStack {
+                Text(title)
+                Spacer()
+                Text(appUsesEnglish ? "\(Int(portion * 100))%" : "\(MarketNumberFormatter.decimal(portion * 100, digits: 0))٪")
+                    .foregroundStyle(.secondary)
+            }
             ProgressView(value: portion).tint(tint)
         }
     }
@@ -538,37 +695,119 @@ private struct AlertSettingsView: View {
     let assetName: String
     @Binding var isEnabled: Bool
     @Binding var threshold: Double
+    @Binding var cooldownMinutes: Int
+    @Binding var alertGold: Bool
+    @Binding var alertDollar: Bool
+    @Binding var alertEuro: Bool
+    @Binding var alertSilver: Bool
+    @Binding var alertRangeBreak: Bool
+    @Binding var timeSensitiveAlerts: Bool
     @Environment(\.dismiss) private var dismiss
+    @State private var testStatus: String?
     var body: some View {
         NavigationStack {
             Form {
-                Section(appText("اعلان‌ها", "Notifications")) { Toggle(appText("هشدار \(assetName)", "Alert for \(assetName)"), isOn: $isEnabled) }
+                Section(appText("اعلان‌ها", "Notifications")) {
+                    Toggle(appText("هشدار نوسان بازار", "Market movement alerts"), isOn: $isEnabled)
+                    Text(appText("مجوز banner، صدا و badge در تنظیمات iPhone مدیریت می‌شود.", "Banner, sound and badge permissions are managed in iPhone Settings."))
+                        .font(.footnote).foregroundStyle(.secondary)
+                    Button(appText("ارسال اعلان آزمایشی", "Send test notification")) {
+                        Task { testStatus = await NotificationManager.shared.sendTestNotification() }
+                    }
+                    if let testStatus {
+                        Text(testStatus).font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 Section(appText("حساسیت", "Sensitivity")) {
                     Slider(value: $threshold, in: 0.5...5, step: 0.5)
-                    Text(appText("هنگام تغییر بیش از \(threshold.formatted(.number.precision(.fractionLength(1))))٪ اطلاع می‌دهیم.", "You will be notified when the move exceeds \(threshold.formatted(.number.precision(.fractionLength(1))))%.")) .font(.footnote).foregroundStyle(.secondary)
+                    Text(appText("برای تغییر بیش از \(MarketNumberFormatter.decimal(threshold))٪ هشدار بده.", "Alert when the move exceeds \(MarketNumberFormatter.decimal(threshold))%.")) .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section(appText("دارایی‌ها و رویدادها", "Assets and events")) {
+                    Toggle(appText("طلا", "Gold"), isOn: $alertGold)
+                    Toggle(appText("دلار", "USD"), isOn: $alertDollar)
+                    Toggle(appText("یورو", "EUR"), isOn: $alertEuro)
+                    Toggle(appText("نقرهٔ ۹۲۵", "Silver (925)"), isOn: $alertSilver)
+                    Toggle(appText("عبور از سقف یا کف ۱۴ روز اخیر", "Crossing the 14-day high or low"), isOn: $alertRangeBreak)
+                    Text(appText("سقف و کف ۱۴ روزه فقط بیشترین و کمترین قیمت ثبت‌شده در ۱۴ روز اخیر هستند؛ پیش‌بینی قیمت نیستند.", "The 14-day high and low are simply the highest and lowest recorded prices over 14 days, not a forecast."))
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section(appText("زمان‌بندی", "Timing")) {
+                    Picker(appText("حداقل فاصلهٔ تکرار", "Minimum repeat interval"), selection: $cooldownMinutes) {
+                        Text(appText("۲۰ دقیقه", "20 minutes")).tag(20)
+                        Text(appText("۱ ساعت", "1 hour")).tag(60)
+                        Text(appText("۴ ساعت", "4 hours")).tag(240)
+                        Text(appText("۱ روز", "1 day")).tag(1_440)
+                    }
+                    Toggle(appText("هشدار حساس به زمان", "Time-sensitive alerts"), isOn: $timeSensitiveAlerts)
+                    Text(appText("فقط برای هشدارهای فعال استفاده می‌شود؛ iOS و حالت Focus ممکن است نمایش آن را محدود کنند.", "Used only for enabled alerts; iOS and Focus settings can still limit delivery."))
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle(appText("تنظیم هشدار", "Alert settings"))
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(appText("انجام شد", "Done")) { dismiss() } } }
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button { dismiss() } label: { Image(systemName: "xmark") }.accessibilityLabel(appText("بستن", "Close")) } }
+            .onChange(of: isEnabled) { _, enabled in
+                if enabled { Task { await NotificationManager.shared.requestAuthorization() } }
+            }
         }
     }
 }
 
 private enum MarketAsset: String, CaseIterable, Identifiable {
-    case gold, dollar
-    var id: String { rawValue }
-    var title: String { self == .gold ? appText("طلا", "Gold") : appText("دلار", "USD") }
-    var displayName: String { self == .gold ? appText("هر گرم طلای ۱۸ عیار", "18K gold (per gram)") : appText("دلار آزاد", "US dollar (open market)") }
-    var snapshot: MarketSnapshot { self == .gold ? .gold : .dollar }
-}
-
-private enum ChartRange: String, CaseIterable, Identifiable {
-    case day, week, month
+    case gold, dollar, euro, silver
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .day: return appText("۱روز", "1D")
+        case .gold: appText("طلا", "Gold")
+        case .dollar: appText("دلار", "USD")
+        case .euro: appText("یورو", "EUR")
+        case .silver: appText("نقره", "Silver")
+        }
+    }
+    var displayName: String {
+        switch self {
+        case .gold: appText("هر گرم طلای ۱۸ عیار", "18K gold (per gram)")
+        case .dollar: appText("دلار آزاد", "US dollar (open market)")
+        case .euro: appText("یورو آزاد", "Euro (open market)")
+        case .silver: appText("هر گرم نقرهٔ ۹۲۵", "Silver 925 (per gram)")
+        }
+    }
+    /// Key of the asset inside TGJU's live `ajax.json` feed and its daily-history endpoint.
+    var tgjuKey: String {
+        switch self {
+        case .gold: "geram18"
+        case .dollar: "price_dollar_rl"
+        case .euro: "price_eur"
+        case .silver: "silver_925"
+        }
+    }
+    var historyURL: URL {
+        URL(string: "https://api.tgju.org/v1/market/indicator/summary-table-data/\(tgjuKey)")!
+    }
+    var snapshot: MarketSnapshot {
+        switch self {
+        case .gold: .gold
+        case .dollar: .dollar
+        case .euro: .euro
+        case .silver: .silver
+        }
+    }
+}
+
+private enum ChartRange: String, CaseIterable, Identifiable {
+    case week, fortnight, month
+    var id: String { rawValue }
+    /// Number of daily closing prices shown.
+    var days: Int {
+        switch self {
+        case .week: return 7
+        case .fortnight: return 14
+        case .month: return 30
+        }
+    }
+    var title: String {
+        switch self {
         case .week: return appText("۷روز", "7D")
+        case .fortnight: return appText("۱۴روز", "14D")
         case .month: return appText("۱ماه", "1M")
         }
     }
@@ -585,7 +824,7 @@ private enum MarketRateMode: String, CaseIterable, Identifiable {
     }
 }
 
-private enum AppLanguage: String {
+enum AppLanguage: String {
     case persian = "fa"
     case english = "en"
 
@@ -597,11 +836,33 @@ private func appText(_ persian: String, _ english: String) -> String {
     (AppLanguage(rawValue: UserDefaults.standard.string(forKey: "appLanguage") ?? "fa") ?? .persian) == .english ? english : persian
 }
 
+/// Keychain access groups are available to both the app and its extension under
+/// the existing development profile, unlike UserDefaults which is sandboxed per target.
+private enum SharedWidgetPreferences {
+    private static let accessGroup = "V43P5A89S8.com.arshia.goldlens.shared"
+    private static let service = "com.arshia.goldlens.preferences"
+    private static let account = "appLanguage"
+
+    static func saveLanguage(_ language: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: accessGroup
+        ]
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = Data(language.utf8)
+        SecItemAdd(item as CFDictionary, nil)
+    }
+}
+
 private var appUsesEnglish: Bool {
     (AppLanguage(rawValue: UserDefaults.standard.string(forKey: "appLanguage") ?? "fa") ?? .persian) == .english
 }
 
 private struct MarketSnapshot {
+    let kind: MarketAsset
     let name: String
     let icon: String
     let tint: Color
@@ -622,6 +883,11 @@ private struct MarketSnapshot {
     let analysis: String
     let series: [Int]
 
+    /// Short unit note for the chart axis (values are scaled by `chartDivisor`).
+    var chartUnitNote: String? {
+        chartDivisor == 1_000 ? appText("محور قیمت: هزار تومان", "Price axis: thousand toman") : nil
+    }
+
     /// A transparent, on-device signal based on the visible price history.
     /// It deliberately does not claim to predict the market or require a remote AI service.
     var dataDrivenAnalysis: String {
@@ -635,7 +901,7 @@ private struct MarketSnapshot {
             ? Array((series + [chartPrice]).suffix(30))
             : quote.history.map { Int(($0 / chartDivisor).rounded()) }
         return MarketSnapshot(
-            name: name, icon: icon, tint: tint, price: MarketNumberFormatter.toman(quote.price), numericPrice: quote.price,
+            kind: kind, name: name, icon: icon, tint: tint, price: MarketNumberFormatter.toman(quote.price), numericPrice: quote.price,
             chartDivisor: chartDivisor, high: MarketNumberFormatter.toman(quote.high ?? quote.price),
             low: MarketNumberFormatter.toman(quote.low ?? quote.price), volume: volume, change: priceChange,
             changeText: MarketNumberFormatter.percent(priceChange), outlook: priceChange >= 0 ? "متمایل به رشد" : "محتاطانه نزولی",
@@ -646,22 +912,44 @@ private struct MarketSnapshot {
         )
     }
 
+    /// One point per stored daily close, dated backwards from today.
     func history(for range: ChartRange) -> [PricePoint] {
-        let count = range == .day ? 6 : range == .week ? 7 : series.count
-        return Array(series.suffix(count)).enumerated().map { offset, value in PricePoint(label: range == .day ? "ساعت \(offset * 4 + 1)" : "\(offset + 1)", value: value) }
+        let values = Array(series.suffix(range.days))
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: .now)
+        return values.enumerated().map { offset, value in
+            let daysAgo = values.count - 1 - offset
+            let date = calendar.date(byAdding: .day, value: -daysAgo, to: today) ?? today
+            return PricePoint(date: date, value: value)
+        }
     }
 
+    var localizedName: String { kind.displayName }
+
     static let gold = MarketSnapshot(
-        name: "هر گرم طلای ۱۸ عیار", icon: "circle.hexagongrid.fill", tint: .orange, price: "۱۷٬۸۴۸٬۵۰۰", numericPrice: 17_848_500, chartDivisor: 1_000,
+        kind: .gold, name: "هر گرم طلای ۱۸ عیار", icon: "circle.hexagongrid.fill", tint: .orange, price: "۱۷٬۸۴۸٬۵۰۰", numericPrice: 17_848_500, chartDivisor: 1_000,
         high: "۱۷٬۹۰۰٬۰۰۰", low: "۱۷٬۷۰۰٬۰۰۰", volume: "متوسط", change: 1.8, changeText: "۱٫۸٪+", outlook: "متمایل به رشد", outlookColor: .green, confidence: 68,
         trendStrength: "مثبت", volatility: "متوسط", support: "۱۷٫۷ م", analysis: "شتاب کوتاه‌مدت مثبت است و قیمت بالاتر از میانگین هفته قرار دارد. نوسان همچنان بالاست.",
         series: [17_240, 17_350, 17_420, 17_310, 17_500, 17_460, 17_610, 17_540, 17_650, 17_570, 17_720, 17_690, 17_849]
     )
     static let dollar = MarketSnapshot(
-        name: "دلار آزاد", icon: "dollarsign.circle.fill", tint: .blue, price: "۱۸۴٬۳۸۵", numericPrice: 184_385, chartDivisor: 1,
+        kind: .dollar, name: "دلار آزاد", icon: "dollarsign.circle.fill", tint: .blue, price: "۱۸۴٬۳۸۵", numericPrice: 184_385, chartDivisor: 1,
         high: "۱۸۵٬۲۰۰", low: "۱۸۳٬۹۰۰", volume: "زیاد", change: -0.6, changeText: "۰٫۶٪−", outlook: "محتاطانه نزولی", outlookColor: .red, confidence: 57,
         trendStrength: "ضعیف", volatility: "زیاد", support: "۱۸۴٬۲۰۰", analysis: "فشار فروش در دو روز اخیر بیشتر شده است. شکست محدودهٔ حمایتی می‌تواند افت بیشتری ایجاد کند.",
         series: [183_400, 183_700, 184_100, 184_300, 184_000, 184_700, 184_500, 184_200, 184_800, 184_100, 184_000, 184_600, 184_385]
+    )
+    // Built-in placeholders shown (redacted) until the first live download.
+    static let euro = MarketSnapshot(
+        kind: .euro, name: "یورو آزاد", icon: "eurosign.circle.fill", tint: .indigo, price: "۲۱۵٬۰۰۰", numericPrice: 215_000, chartDivisor: 1,
+        high: "۲۱۶٬۰۰۰", low: "۲۱۴٬۰۰۰", volume: "متوسط", change: 0, changeText: "۰٪+", outlook: "خنثی", outlookColor: .orange, confidence: 55,
+        trendStrength: "ضعیف", volatility: "متوسط", support: "۲۱۴٬۰۰۰", analysis: "",
+        series: [213_800, 214_200, 214_900, 214_500, 215_300, 215_100, 214_800, 215_400, 215_000]
+    )
+    static let silver = MarketSnapshot(
+        kind: .silver, name: "هر گرم نقرهٔ ۹۲۵", icon: "circle.grid.2x2.fill", tint: .gray, price: "۱۲۰٬۰۰۰", numericPrice: 120_000, chartDivisor: 1,
+        high: "۱۲۱٬۰۰۰", low: "۱۱۹٬۰۰۰", volume: "متوسط", change: 0, changeText: "۰٪+", outlook: "خنثی", outlookColor: .orange, confidence: 55,
+        trendStrength: "ضعیف", volatility: "متوسط", support: "۱۱۹٬۰۰۰", analysis: "",
+        series: [118_900, 119_400, 119_800, 119_500, 120_200, 120_100, 119_900, 120_300, 120_000]
     )
 }
 
@@ -740,7 +1028,7 @@ private struct MarketTechnicalAnalysis {
     }
     var volatilityText: String {
         let value = MarketNumberFormatter.decimal(volatility)
-        return "\(value)%"
+        return appUsesEnglish ? "\(value)%" : "\(value)٪"
     }
     func supportText(divisor: Double) -> String {
         let support = Double(series.suffix(14).min() ?? series.last ?? 0) * divisor
@@ -750,20 +1038,29 @@ private struct MarketTechnicalAnalysis {
         let move = MarketNumberFormatter.decimal(abs(momentum))
         let relationship: String
         if average30 == nil {
-            relationship = appText("دادهٔ کافی برای مقایسهٔ میانگین بلندمدت هنوز نیست", "not enough history is available for a longer average")
+            relationship = appText("هنوز دادهٔ کافی برای مقایسه با روند بلندمدت نداریم", "there is not enough history yet to compare a longer-term trend")
         } else {
             relationship = isUptrend
-                ? appText("میانگین ۷روزه بالاتر از میانگین تاریخچه است", "the 7-day average is above the historical average")
-                : appText("میانگین ۷روزه پایین‌تر از میانگین تاریخچه است", "the 7-day average is below the historical average")
+                ? appText("میانگین قیمت ۷ روز اخیر از میانگین بلندمدت بالاتر است", "the 7-day average price is above the longer-term average")
+                : appText("میانگین قیمت ۷ روز اخیر از میانگین بلندمدت پایین‌تر است", "the 7-day average price is below the longer-term average")
         }
-        let rsiText = rsi.map { MarketNumberFormatter.decimal($0, digits: 0) } ?? "—"
         return appUsesEnglish
-            ? "Seven-day movement: \(move)% \(momentum >= 0 ? "up" : "down"); \(relationship). RSI(14): \(rsiText), daily-return volatility: \(volatilityText)."
-            : "تغییر هفت‌روزه: \(move)٪ \(momentum >= 0 ? "افزایش" : "کاهش")؛ \(relationship). RSI(۱۴): \(rsiText)، نوسان بازده روزانه: \(volatilityText)."
+            ? "Over the last 7 days, the price is \(move)% \(momentum >= 0 ? "higher" : "lower"). \(relationship). Daily price variability is \(volatilityText)."
+            : "قیمت در ۷ روز گذشته \(move)٪ \(momentum >= 0 ? "بیشتر" : "کمتر") شده است. \(relationship). نوسان روزانهٔ قیمت \(volatilityText) است."
+    }
+
+    var rsiExplanation: String {
+        guard let rsi else {
+            return appText("RSI پس از ثبت دست‌کم ۱۵ قیمت روزانه محاسبه می‌شود.", "RSI is calculated after at least 15 daily prices are available.")
+        }
+        let value = MarketNumberFormatter.decimal(rsi, digits: 0)
+        return appUsesEnglish
+            ? "RSI measures the balance of recent buying and selling on a 0–100 scale. The current value is \(value); values near 50 are broadly balanced."
+            : "RSI شاخصی از ۰ تا ۱۰۰ برای سنجش تعادل خرید و فروش اخیر است. مقدار فعلی \(value) است؛ عدد نزدیک ۵۰ معمولاً تعادل نسبی را نشان می‌دهد."
     }
 }
 
-private struct PricePoint: Identifiable { let label: String; let value: Int; var id: String { label } }
+private struct PricePoint: Identifiable { let date: Date; let value: Int; var id: Date { date } }
 
 private struct MarketQuote {
     let price: Double
@@ -773,68 +1070,90 @@ private struct MarketQuote {
     let history: [Double]
 }
 
+/// What the user chose in the alert sheet; passed into every refresh so alert
+/// rules are always evaluated with the current settings.
+private struct AlertPreferences {
+    var enabled: Bool
+    var threshold: Double
+    var cooldownMinutes: Int
+    var assets: Set<MarketAsset>
+    var rangeBreak: Bool
+    var timeSensitive: Bool
+    var liveActivity: Bool
+}
+
 @MainActor
 private final class MarketStore: ObservableObject {
     @Published private(set) var lastUpdated = Date()
     @Published private(set) var isRefreshing = false
-    @Published private(set) var sourceTitle = "منبع عمومی"
+    @Published private(set) var hasLiveData = false
+    @Published private(set) var sourceTitle = appText("منبع عمومی", "Public source")
     @Published private(set) var connectionMessage: String?
-    @Published private(set) var events = MarketEvent.sample()
+    @Published private(set) var events: [MarketEvent] = []
 
-    @Published private var snapshots: [MarketAsset: MarketSnapshot] = [
-        .gold: .gold,
-        .dollar: .dollar
-    ]
-    private var lastAlertDate: [MarketAsset: Date] = [:]
+    @Published private var snapshots: [MarketAsset: MarketSnapshot] =
+        Dictionary(uniqueKeysWithValues: MarketAsset.allCases.map { ($0, $0.snapshot) })
+    private var lastAlertDate: [String: Date] = [:]
+    private var hasReceivedInitialQuotes = false
+    private var isUsingOfflineCache = false
 
     init() {
         guard let cache = OfflineMarketCache.load() else { return }
-        snapshots[.gold] = snapshots[.gold]?.updated(with: MarketQuote(price: cache.goldPrice, high: nil, low: nil, changePercent: nil, history: [])) ?? .gold
-        snapshots[.dollar] = snapshots[.dollar]?.updated(with: MarketQuote(price: cache.dollarPrice, high: nil, low: nil, changePercent: nil, history: [])) ?? .dollar
+        for asset in MarketAsset.allCases {
+            guard let price = cache.prices[asset.rawValue], let base = snapshots[asset] else { continue }
+            snapshots[asset] = base.updated(with: MarketQuote(
+                price: price, high: nil, low: nil,
+                changePercent: cache.changes[asset.rawValue] ?? 0, history: []
+            ))
+        }
         lastUpdated = cache.updatedAt
-        sourceTitle = "آخرین دادهٔ ذخیره‌شده"
-        connectionMessage = "حالت آفلاین: آخرین نرخ ذخیره‌شده نمایش داده می‌شود."
+        isUsingOfflineCache = true
+        sourceTitle = appText("آخرین دادهٔ ذخیره‌شده", "Last saved rates")
+        connectionMessage = appText("اینترنت در دسترس نیست؛ آخرین نرخ ذخیره‌شده نمایش داده می‌شود.", "Internet connection is unavailable. The last saved rates are shown.")
     }
 
     func snapshot(for asset: MarketAsset) -> MarketSnapshot {
         snapshots[asset] ?? asset.snapshot
     }
 
-    func refresh(notificationsEnabled: Bool, threshold: Double, rateMode: MarketRateMode) async {
+    func refresh(rateMode: MarketRateMode, alerts: AlertPreferences) async {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
 
         let result = await MarketDataClient.fetchQuotes(mode: rateMode)
         guard case let .success(remoteQuotes) = result else {
-            sourceTitle = "منبع قیمت در دسترس نیست"
-            if case let .failure(error) = result {
-                connectionMessage = "\(error.localizedDescription) آخرین نرخ موجود نمایش داده می‌شود."
-            } else {
-                connectionMessage = "ارتباط با منبع قیمت برقرار نشد؛ آخرین نرخ موجود نمایش داده می‌شود."
-            }
+            isUsingOfflineCache = true
+            sourceTitle = appText("منبع نرخ در دسترس نیست", "Rate source unavailable")
+            connectionMessage = appText("اینترنت یا منبع نرخ در دسترس نیست؛ آخرین نرخ ذخیره‌شده نمایش داده می‌شود.", "The internet connection or rate source is unavailable. The last saved rates are shown.")
             return
         }
 
+        isUsingOfflineCache = false
+        hasLiveData = true
         sourceTitle = rateMode.title
         connectionMessage = nil
 
+        // The first download is compared with built-in/cached numbers, so it must not
+        // raise alerts or "events".
+        let isFirstLoad = !hasReceivedInitialQuotes
+
         for asset in MarketAsset.allCases {
-            let current = snapshot(for: asset)
             guard let quote = remoteQuotes[asset] else { continue }
-            let hasMeaningfulPriceChange = current.numericPrice > 0 && abs(quote.price - current.numericPrice) / current.numericPrice >= 0.0001
+            let current = snapshot(for: asset)
+            let hasMeaningfulPriceChange = !isFirstLoad
+                && current.numericPrice > 0
+                && abs(quote.price - current.numericPrice) / current.numericPrice >= 0.0001
             let updated = current.updated(with: quote)
             snapshots[asset] = updated
 
             if asset == .gold {
-                await MarketLiveActivityManager.shared.update(with: updated)
+                await MarketLiveActivityManager.shared.update(with: updated, enabled: alerts.liveActivity)
             }
 
-            if notificationsEnabled,
-               abs(updated.change) >= threshold,
-               canSendAlert(for: asset) {
-                await NotificationManager.shared.sendPriceAlert(for: updated)
-                lastAlertDate[asset] = .now
+            if !isFirstLoad, alerts.enabled, alerts.assets.contains(asset),
+               await NotificationManager.shared.canPostAlerts() {
+                await evaluateAlerts(for: asset, updated: updated, quote: quote, alerts: alerts)
             }
 
             if hasMeaningfulPriceChange {
@@ -844,7 +1163,7 @@ private final class MarketStore: ObservableObject {
                     MarketEvent(
                         asset: asset,
                         title: "\(direction) \(asset.title): \(updated.changeText)",
-                        time: appText("همین حالا", "Just now"),
+                        date: .now,
                         icon: updated.change >= 0 ? "arrow.up.right.circle.fill" : "arrow.down.right.circle.fill",
                         tint: updated.outlookColor
                     ),
@@ -854,38 +1173,107 @@ private final class MarketStore: ObservableObject {
         }
 
         events = Array(events.prefix(8))
+        hasReceivedInitialQuotes = true
         lastUpdated = Date()
-        OfflineMarketCache.save(
-            goldPrice: snapshot(for: .gold).numericPrice,
-            dollarPrice: snapshot(for: .dollar).numericPrice,
-            updatedAt: lastUpdated
-        )
+
+        var prices: [String: Double] = [:]
+        var changes: [String: Double] = [:]
+        for asset in MarketAsset.allCases {
+            let snapshot = snapshot(for: asset)
+            prices[asset.rawValue] = snapshot.numericPrice
+            changes[asset.rawValue] = snapshot.change
+        }
+        OfflineMarketCache.save(prices: prices, changes: changes, updatedAt: lastUpdated)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
-    private func canSendAlert(for asset: MarketAsset) -> Bool {
-        guard let date = lastAlertDate[asset] else { return true }
-        return Date().timeIntervalSince(date) >= 20 * 60
+    // MARK: Alerts
+
+    private func evaluateAlerts(for asset: MarketAsset, updated: MarketSnapshot, quote: MarketQuote, alerts: AlertPreferences) async {
+        // 1) Movement above the chosen threshold.
+        let moveKey = "\(asset.rawValue)-move"
+        if abs(updated.change) >= alerts.threshold,
+           canSendAlert(key: moveKey, cooldownMinutes: alerts.cooldownMinutes) {
+            await NotificationManager.shared.sendAlert(
+                id: moveKey,
+                title: appText("هشدار نوسان \(asset.displayName)", "\(asset.displayName) movement alert"),
+                body: appText("قیمت به \(updated.price) تومان رسید (\(updated.changeText)).", "Price reached \(updated.price) toman (\(updated.changeText))."),
+                timeSensitive: alerts.timeSensitive
+            )
+            lastAlertDate[moveKey] = .now
+        }
+
+        // 2) Crossing the highest / lowest price of the previous 14 daily closes.
+        guard alerts.rangeBreak else { return }
+        let window = Array(updated.series.dropLast().suffix(14))
+        guard window.count >= 7, let high = window.max(), let low = window.min() else { return }
+        let latest = Int((quote.price / updated.chartDivisor).rounded())
+        let rangeKey = "\(asset.rawValue)-range"
+        guard latest > high || latest < low,
+              canSendAlert(key: rangeKey, cooldownMinutes: alerts.cooldownMinutes) else { return }
+        let above = latest > high
+        await NotificationManager.shared.sendAlert(
+            id: rangeKey,
+            title: appText("عبور از محدودهٔ ۱۴ روزه", "14-day range break"),
+            body: above
+                ? appText("\(asset.displayName) از بالاترین قیمت ۱۴ روز اخیر عبور کرد: \(updated.price) تومان.", "\(asset.displayName) moved above its 14-day high: \(updated.price) toman.")
+                : appText("\(asset.displayName) از پایین‌ترین قیمت ۱۴ روز اخیر پایین‌تر رفت: \(updated.price) تومان.", "\(asset.displayName) moved below its 14-day low: \(updated.price) toman."),
+            timeSensitive: alerts.timeSensitive
+        )
+        lastAlertDate[rangeKey] = .now
+    }
+
+    private func canSendAlert(key: String, cooldownMinutes: Int) -> Bool {
+        guard let date = lastAlertDate[key] else { return true }
+        return Date().timeIntervalSince(date) >= Double(cooldownMinutes) * 60
     }
 
     func resetEventsForCurrentLanguage() {
-        events = MarketEvent.sample()
+        // Events are display text. Clear old-language items instead
+        // of showing a mixed-language history after a language change.
+        events = []
+        sourceTitle = isUsingOfflineCache
+            ? appText("آخرین دادهٔ ذخیره‌شده", "Last saved rates")
+            : sourceTitle
+        if isUsingOfflineCache {
+            connectionMessage = appText("اینترنت یا منبع نرخ در دسترس نیست؛ آخرین نرخ ذخیره‌شده نمایش داده می‌شود.", "The internet connection or rate source is unavailable. The last saved rates are shown.")
+        }
     }
 }
 
 private struct OfflineMarketCache: Codable {
-    let goldPrice: Double
-    let dollarPrice: Double
+    let prices: [String: Double]
+    let changes: [String: Double]
     let updatedAt: Date
-    private static let key = "offlineMarketCache.v1"
+    private static let key = "offlineMarketCache.v2"
+    private static let legacyKey = "offlineMarketCache.v1"
 
-    static func load() -> OfflineMarketCache? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        return try? JSONDecoder().decode(OfflineMarketCache.self, from: data)
+    /// Format used before euro/silver existed.
+    private struct Legacy: Codable {
+        let goldPrice: Double
+        let dollarPrice: Double
+        let updatedAt: Date
     }
 
-    static func save(goldPrice: Double, dollarPrice: Double, updatedAt: Date) {
-        let cache = OfflineMarketCache(goldPrice: goldPrice, dollarPrice: dollarPrice, updatedAt: updatedAt)
+    static func load() -> OfflineMarketCache? {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: key),
+           let cache = try? JSONDecoder().decode(OfflineMarketCache.self, from: data) {
+            return cache
+        }
+        if let data = defaults.data(forKey: legacyKey),
+           let old = try? JSONDecoder().decode(Legacy.self, from: data) {
+            return OfflineMarketCache(
+                prices: [MarketAsset.gold.rawValue: old.goldPrice, MarketAsset.dollar.rawValue: old.dollarPrice],
+                changes: [:],
+                updatedAt: old.updatedAt
+            )
+        }
+        return nil
+    }
+
+    static func save(prices: [String: Double], changes: [String: Double], updatedAt: Date) {
+        let cache = OfflineMarketCache(prices: prices, changes: changes, updatedAt: updatedAt)
         guard let data = try? JSONEncoder().encode(cache) else { return }
         UserDefaults.standard.set(data, forKey: key)
     }
@@ -893,47 +1281,55 @@ private struct OfflineMarketCache: Codable {
 
 private enum MarketDataClient {
     private static let liveURL = URL(string: "https://call.tgju.org/ajax.json")!
-    private static let dollarFallbackURL = URL(string: "https://api.tgju.org/v1/market/indicator/summary-table-data/price_dollar_rl")!
-    private static let goldFallbackURL = URL(string: "https://api.tgju.org/v1/market/indicator/summary-table-data/geram18")!
 
     static func fetchQuotes(mode: MarketRateMode) async -> Result<[MarketAsset: MarketQuote], Error> {
         do {
+            // Daily history feeds the local indicators. It is much larger than the live
+            // endpoint, so a slow/failed history response must never hide a valid live rate.
+            async let histories = fetchHistories()
+
             if mode == .live {
                 let live = try parseLiveQuotes(from: await request(liveURL, timeout: 8))
-                guard live.count == MarketAsset.allCases.count else { throw MarketDataError.unavailable }
+                // Gold and USD are required; euro / silver are optional extras.
+                guard live[.gold] != nil, live[.dollar] != nil else { throw MarketDataError.unavailable }
 
-                // Daily history is useful for local indicators, but it is much larger than
-                // the live endpoint. A slow history response must never hide a valid live rate.
-                async let dollarData: Data? = try? request(dollarFallbackURL, timeout: 8)
-                async let goldData: Data? = try? request(goldFallbackURL, timeout: 8)
-                let (dollarResponse, goldResponse) = await (dollarData, goldData)
-                let fallback = [
-                    MarketAsset.dollar: dollarResponse.flatMap { try? parseFallbackQuote(from: $0) },
-                    MarketAsset.gold: goldResponse.flatMap { try? parseFallbackQuote(from: $0) }
-                ]
-                return .success(MarketAsset.allCases.reduce(into: [:]) { quotes, asset in
-                    guard let liveQuote = live[asset] else { return }
-                    let historyQuote = fallback[asset] ?? nil
+                let history = await histories
+                var quotes: [MarketAsset: MarketQuote] = [:]
+                for (asset, liveQuote) in live {
                     quotes[asset] = MarketQuote(
                         price: liveQuote.price,
                         high: liveQuote.high,
                         low: liveQuote.low,
                         changePercent: liveQuote.changePercent,
-                        history: historyQuote?.history ?? []
+                        history: history[asset]?.history ?? []
                     )
-                })
+                }
+                return .success(quotes)
             }
 
-            async let dollarData = request(dollarFallbackURL)
-            async let goldData = request(goldFallbackURL)
-            let (dollarResponse, goldResponse) = try await (dollarData, goldData)
-            let fallback = [
-                MarketAsset.dollar: try parseFallbackQuote(from: dollarResponse),
-                MarketAsset.gold: try parseFallbackQuote(from: goldResponse)
-            ]
-            return .success(fallback)
+            let history = await histories
+            guard history[.gold] != nil, history[.dollar] != nil else { throw MarketDataError.unavailable }
+            return .success(history)
         } catch {
             return .failure(error)
+        }
+    }
+
+    /// Downloads the daily table of every asset in parallel; failures simply leave an asset out.
+    private static func fetchHistories() async -> [MarketAsset: MarketQuote] {
+        await withTaskGroup(of: (MarketAsset, MarketQuote?).self) { group in
+            for asset in MarketAsset.allCases {
+                let url = asset.historyURL
+                group.addTask { @MainActor in
+                    guard let data = try? await request(url, timeout: 10) else { return (asset, nil) }
+                    return (asset, try? parseFallbackQuote(from: data))
+                }
+            }
+            var result: [MarketAsset: MarketQuote] = [:]
+            for await (asset, quote) in group {
+                if let quote { result[asset] = quote }
+            }
+            return result
         }
     }
 
@@ -952,11 +1348,12 @@ private enum MarketDataClient {
         let json = try JSONSerialization.jsonObject(with: data)
         guard let root = json as? [String: Any] else { throw URLError(.cannotParseResponse) }
         let current = root["current"] as? [String: Any] ?? root
-        let dollar = quote(from: current["price_dollar_rl"])
-        let gold = quote(from: current["geram18"])
         var quotes: [MarketAsset: MarketQuote] = [:]
-        if let dollar { quotes[.dollar] = normalizeRial(dollar) }
-        if let gold { quotes[.gold] = normalizeRial(gold) }
+        for asset in MarketAsset.allCases {
+            if let parsed = quote(from: current[asset.tgjuKey]) {
+                quotes[asset] = normalizeRial(parsed)
+            }
+        }
         return quotes
     }
 
@@ -1044,12 +1441,20 @@ private final class NotificationManager: NSObject, UNUserNotificationCenterDeleg
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound])
     }
 
-    func sendPriceAlert(for snapshot: MarketSnapshot) async {
+    func canPostAlerts() async -> Bool {
+        let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
+        return status == .authorized || status == .provisional
+    }
+
+    func sendAlert(id: String, title: String, body: String, timeSensitive: Bool) async {
         let content = UNMutableNotificationContent()
-        content.title = appText("هشدار نوسان \(snapshot.name)", "Price movement alert")
-        content.body = appText("قیمت به \(snapshot.price) تومان رسید (\(snapshot.changeText)).", "Price reached \(snapshot.price) toman (\(snapshot.changeText)).")
+        content.title = title
+        content.body = body
         content.sound = .default
-        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        // Only has an effect when the Time Sensitive Notifications capability is enabled.
+        content.interruptionLevel = timeSensitive ? .timeSensitive : .active
+        // Same id => a newer alert replaces the previous one for that asset/rule.
+        let request = UNNotificationRequest(identifier: "goldlens.alert.\(id)", content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
     }
 
@@ -1102,15 +1507,33 @@ private final class MarketLiveActivityManager {
     static let shared = MarketLiveActivityManager()
     private var activity: Activity<MarketLiveActivityAttributes>?
 
-    func update(with snapshot: MarketSnapshot) async {
-        guard #available(iOS 16.1, *) else { return }
-        let state = MarketLiveActivityAttributes.ContentState(price: snapshot.price, change: snapshot.changeText, updatedAt: .now)
-        if let activity {
-            await activity.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(300)))
-        } else {
-            let attributes = MarketLiveActivityAttributes(assetName: snapshot.name, symbol: snapshot.icon)
-            activity = try? Activity.request(attributes: attributes, content: ActivityContent(state: state, staleDate: Date().addingTimeInterval(300)), pushType: nil)
+    func update(with snapshot: MarketSnapshot, enabled: Bool) async {
+        guard enabled else {
+            await end()
+            return
         }
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+
+        let state = MarketLiveActivityAttributes.ContentState(price: snapshot.price, change: snapshot.changeText, updatedAt: .now)
+        let content = ActivityContent(state: state, staleDate: Date().addingTimeInterval(900))
+
+        // Re-use an activity that survived an app relaunch instead of stacking duplicates.
+        if activity == nil {
+            activity = Activity<MarketLiveActivityAttributes>.activities.first
+        }
+        if let activity, activity.activityState == .active {
+            await activity.update(content)
+        } else {
+            let attributes = MarketLiveActivityAttributes(assetName: snapshot.localizedName, symbol: snapshot.icon)
+            activity = try? Activity.request(attributes: attributes, content: content, pushType: nil)
+        }
+    }
+
+    func end() async {
+        for running in Activity<MarketLiveActivityAttributes>.activities {
+            await running.end(nil, dismissalPolicy: .immediate)
+        }
+        activity = nil
     }
 }
 
@@ -1141,16 +1564,12 @@ private enum MarketNumberFormatter {
 }
 
 private struct MarketEvent: Identifiable {
+    let id = UUID()
     let asset: MarketAsset?
-    let title: String; let time: String; let icon: String; let tint: Color
-    var id: String { "\(asset?.rawValue ?? "general")-\(title)" }
-    static func sample() -> [MarketEvent] {
-        [
-        MarketEvent(asset: .gold, title: appText("طلا از مقاومت روزانه عبور کرد", "Gold crossed daily resistance"), time: appText("۱۲ دقیقه پیش", "12 minutes ago"), icon: "arrow.up.right.circle.fill", tint: .green),
-        MarketEvent(asset: .dollar, title: appText("نوسان دلار به محدودهٔ هشدار رسید", "USD volatility reached the alert range"), time: appText("۴۵ دقیقه پیش", "45 minutes ago"), icon: "bell.badge.fill", tint: .orange),
-        MarketEvent(asset: nil, title: appText("خلاصهٔ روزانه آماده است", "Daily summary is ready"), time: appText("امروز، ۰۹:۰۰", "Today, 09:00"), icon: "doc.text.fill", tint: .blue)
-        ]
-    }
+    let title: String
+    let date: Date
+    let icon: String
+    let tint: Color
 }
 
 struct ContentView_Previews: PreviewProvider {

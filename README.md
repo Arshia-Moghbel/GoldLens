@@ -1,225 +1,61 @@
 # GoldLens
-📈 Gold Investing
 
 <p align="center">
-  <img src="Screenshots/app-icon.png" width="120" alt="Gold Investing Logo">
-</p>
-<p align="center">
-  <strong>An elegant iOS application for real-time Gold & Currency tracking with AI-powered market analysis.</strong>
-</p>
-<p align="center">
+  <strong>A native SwiftUI app for tracking Iran's open-market gold, USD, EUR and silver rates, with local (on-device) trend analysis.</strong>
 </p>
 
-⸻
+> **Status:** active development. All data comes from public [TGJU](https://www.tgju.org) endpoints and is **not** investment advice.
 
-✨ Overview
+## Features
 
-Gold Investing is a modern native iOS application designed to help users monitor gold and foreign exchange markets with an intuitive interface, real-time data, and intelligent market insights.
+- Live rates for 18K gold (per gram), US dollar, euro and silver 925 (per gram)
+- Price chart (7 / 14 / 30 daily closes) with trend, volatility, 14-day low and RSI
+- On-device, descriptive analysis — no remote AI service, no price prediction
+- Price alerts: movement above a threshold, optional 14-day high/low break, per-asset selection, cooldown and Time Sensitive delivery
+- Portfolio tracker (grams of gold + dollars) valued at the current rates
+- Home Screen widget, Live Activity for the gold price, Home Screen quick actions and `goldlens://` deep links
+- Offline mode: the last saved rates are shown (and clearly labelled) when the network or source is unavailable
+- Persian (RTL) and English interface, switchable inside the app (Settings tab) or in iOS Settings
 
-The goal is to provide fast, reliable, and user-friendly financial information while keeping the interface clean and beautiful.
+## Requirements
 
-> **Status:** 🚧 In Active Development
+- Xcode 26 or newer, iOS 26.0+
+- Set your own *Development Team* for both targets (`GoldLens`, `GoldLensWidgetsExtension`)
+- Keychain sharing is used to hand the chosen language to the widget. The access group is
+  `<TeamID>.com.arshia.goldlens.shared`; if you change the team or bundle id, update
+  `SharedWidgetPreferences` (in `ContentView.swift` and `GoldLensWidgets.swift`) and both `.entitlements` files.
+- Optional: enable the *Time Sensitive Notifications* capability to make the "time-sensitive alerts" switch effective.
 
-⸻
+## Project layout
 
-📱 Screenshots
+```
+GoldLens/
+├── GoldLens/                 App target
+│   ├── GoldLens.swift        @main, app + scene delegate (quick actions)
+│   ├── ContentView.swift     UI, market store, TGJU client, notifications, Live Activity
+│   ├── Settings.bundle/      Settings shown in the iOS Settings app
+│   └── Assets.xcassets/
+└── GoldLensWidgets/          Widget + Live Activity extension
+```
 
-Home	Chart
-	
-AI Analysis	Watchlist
-	
+## Data source notes
 
-⸻
+Rates are read from `call.tgju.org/ajax.json` (live) and `api.tgju.org/.../summary-table-data/<key>` (daily history).
+Keys used: `geram18`, `price_dollar_rl`, `price_eur`, `silver_925`. Gold and USD are required for a refresh to succeed;
+euro and silver are optional and are simply skipped if the source does not return them.
 
-🚀 Features
+## Build
 
-* 📈 Live Gold Prices
-* 💵 Live Currency Exchange Rates
-* 📊 Interactive Charts
-* 🤖 AI Market Analysis
-* 🔔 Price Alerts
-* ⭐ Favorites
-* 📉 Historical Data
-* 🌙 Dark Mode
-* ⚡ Native Performance
-* 🔍 Powerful Search
+```
+open GoldLens.xcodeproj
+```
 
-⸻
+Select the `GoldLens` scheme and run. CI (`.github/workflows/swift.yml`) builds the app and the widget extension without code signing.
 
-🏗 Architecture
+## License
 
-The application follows the MVVM (Model-View-ViewModel) architecture.
+MIT — see [LICENSE](LICENSE).
 
-View
- │
- ▼
-ViewModel
- │
- ▼
-Repository
- │
- ▼
-Network Layer
- │
- ▼
-REST API
+## Author
 
-Advantages
-
-* Clean Architecture
-* Testable
-* Scalable
-* Easy Maintenance
-* Reusable Components
-
-⸻
-
-📂 Project Structure
-
-GoldInvesting/
-├── App/
-│
-├── Models/
-│
-├── Views/
-│
-├── ViewModels/
-│
-├── Services/
-│
-├── Networking/
-│
-├── Components/
-│
-├── Extensions/
-│
-├── Resources/
-│
-├── Assets.xcassets/
-│
-├── Utilities/
-│
-└── SupportingFiles/
-
-⸻
-
-🌐 API
-
-Example REST endpoint:
-
-GET /gold/latest
-GET /currency/latest
-GET /analysis
-
-Expected Response
-
-{
-    "gold_price": 7245000,
-    "usd_price": 93400,
-    "change": 1.82,
-    "trend": "bullish"
-}
-
-⸻
-
-⚙️ Technologies
-
-* Swift 6
-* SwiftUI
-* MVVM
-* URLSession
-* Async/Await
-* Codable
-* REST API
-* JSON
-* Combine
-* Charts
-
-⸻
-
-📦 Installation
-
-Clone the repository
-
-git clone https://github.com/yourusername/GoldInvesting.git
-
-Go to the project
-
-cd GoldInvesting
-
-Open in Xcode
-
-GoldInvesting.xcodeproj
-
-Run the application.
-
-⸻
-
-📋 Roadmap
-
-* ✅ Live Gold Prices
-* ✅ Live Currency Prices
-* ✅ Data-driven market analysis
-* ✅ Price notifications
-* ✅ Portfolio tracking
-* ⏳ Apple Watch companion — requires a paired Apple Watch for on-device delivery and validation
-* ✅ Home Screen widgets and Live Activities
-* ✅ iPad support
-* ✅ Persian and English interface
-* ✅ Offline last-known-price mode
-
-⸻
-
-📊 Performance Goals
-
-* Native iOS Performance
-* Fast Network Requests
-* Smooth Animations
-* Battery Efficient
-* Lightweight UI
-
-⸻
-
-🧪 Testing
-
-Unit Tests
-UI Tests
-Integration Tests
-
-⸻
-
-🤝 Contributing
-
-Contributions are welcome.
-
-1. Fork the repository
-2. Create your feature branch
-3. Commit your changes
-4. Push to your branch
-5. Open a Pull Request
-
-⸻
-
-📄 License
-
-This project is licensed under the MIT License.
-
-⸻
-
-👨‍💻 Author
-
-Arshia Moghbel
-
-Swift Developer • iOS Enthusiast • AI & FinTech
-
-GitHub:
-
-https://github.com/Arshia-Moghbel
-
-⸻
-
-<p align="center">
-
-Made with ❤️ using SwiftUI
-
-</p>
+Arshia Moghbel — https://github.com/Arshia-Moghbel

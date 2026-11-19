@@ -37,8 +37,10 @@ struct GoldLensWidgetsLiveActivity: Widget {
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Image(systemName: "circle.hexagongrid.fill")
-                        .foregroundStyle(.orange)
+                    Link(destination: URL(string: "goldlens://market/gold")!) {
+                        Image(systemName: "circle.hexagongrid.fill")
+                            .foregroundStyle(.orange)
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text(context.state.change)
@@ -46,18 +48,24 @@ struct GoldLensWidgetsLiveActivity: Widget {
                         .foregroundStyle(context.state.change.contains("−") ? .red : .green)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack {
-                        Text(context.attributes.assetName)
-                        Spacer()
-                        Text(context.state.price + " تومان")
-                            .font(.headline.monospacedDigit())
+                    Link(destination: URL(string: "goldlens://market/gold")!) {
+                        HStack {
+                            Text(context.attributes.assetName)
+                            Spacer()
+                            Text(context.state.price + " تومان")
+                                .font(.headline.monospacedDigit())
+                        }
                     }
                 }
             } compactLeading: {
-                Image(systemName: "circle.hexagongrid.fill").foregroundStyle(.orange)
+                Link(destination: URL(string: "goldlens://market/gold")!) {
+                    Image(systemName: "circle.hexagongrid.fill").foregroundStyle(.orange)
+                }
             } compactTrailing: {
-                Text(context.state.price)
-                    .font(.caption2.monospacedDigit())
+                Link(destination: URL(string: "goldlens://market/gold")!) {
+                    Text(context.state.price)
+                        .font(.caption2.monospacedDigit())
+                }
             } minimal: {
                 Image(systemName: "circle.hexagongrid.fill").foregroundStyle(.orange)
             }

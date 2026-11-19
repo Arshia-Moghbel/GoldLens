@@ -1,1 +1,57 @@
-*.DS_Store
+# macOS
+.DS_Store
+**/.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode - User Data
+**/xcuserdata/
+*.xcuserstate
+
+# Xcode - Build
+build/
+DerivedData/
+*.hmap
+*.ipa
+*.dSYM
+*.dSYM.zip
+
+# Xcode - Temporary Files
+*.xccheckout
+*.moved-aside
+*.xcscmblueprint
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/
+
+# CocoaPods
+Pods/
+
+# Carthage
+Carthage/Build/
+
+# Fastlane
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots/
+fastlane/test_output/
+
+# Archives
+*.xcarchive
+
+# Logs
+*.log
+
+# Temporary Files
+*.tmp
+*.temp
+*.swp
+*~
+
+# Environment / Secrets
+.env
+.env.*
+!.env.example

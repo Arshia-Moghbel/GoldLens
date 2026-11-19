@@ -1,7 +1,7 @@
 {
   "images" : [
     {
-      "filename" : "GoldLens2.png",
+      "filename" : "GoldLens.png",
       "idiom" : "universal",
       "platform" : "ios",
       "size" : "1024x1024"
@@ -13,7 +13,7 @@
           "value" : "dark"
         }
       ],
-      "filename" : "ChatGPT Image Jul 13, 2026 at 12_47_17 AM.png",
+      "filename" : "GoldLens-Dark.png",
       "idiom" : "universal",
       "platform" : "ios",
       "size" : "1024x1024"

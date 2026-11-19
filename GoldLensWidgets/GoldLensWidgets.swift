@@ -1,5 +1,6 @@
 import AppIntents
 import Foundation
+import Security
 import SwiftUI
 import WidgetKit
 
@@ -30,8 +31,8 @@ struct SimpleEntry: TimelineEntry {
         date: .now,
         configuration: ConfigurationAppIntent(),
         quotes: [
-            WidgetQuote(title: "Gold", icon: "circle.hexagongrid.fill", value: "—"),
-            WidgetQuote(title: "USD", icon: "dollarsign.circle.fill", value: "—")
+            WidgetQuote(title: WidgetMarketClient.goldTitle, icon: "circle.hexagongrid.fill", value: "—"),
+            WidgetQuote(title: WidgetMarketClient.usdTitle, icon: "dollarsign.circle.fill", value: "—")
         ]
     )
 }
@@ -55,14 +56,24 @@ struct GoldLensWidgetsEntryView: View {
             }
 
             if entry.quotes.isEmpty {
-                ContentUnavailableView("نرخ در دسترس نیست", systemImage: "wifi.exclamationmark")
-                    .font(.caption)
+                VStack(spacing: 5) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.title3)
+                    Text(WidgetMarketClient.offlineTitle)
+                        .font(.caption.bold())
+                    Text(WidgetMarketClient.offlineDetail)
+                        .font(.caption2)
+                        .multilineTextAlignment(.center)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ForEach(entry.quotes) { quote in
                     HStack(spacing: 8) {
                         Image(systemName: quote.icon)
                             .foregroundStyle(quote.icon == "circle.hexagongrid.fill" ? .orange : .blue)
-                        Text(quote.shortTitle)
+                        Text(quote.title)
                             .font(.caption)
                             .lineLimit(1)
                             .minimumScaleFactor(0.75)
@@ -99,7 +110,6 @@ struct WidgetQuote: Identifiable {
     let icon: String
     let value: String
     var id: String { title }
-    var shortTitle: String { icon == "circle.hexagongrid.fill" ? "Gold" : "USD" }
 }
 
 enum WidgetMarketClient {
@@ -120,8 +130,8 @@ enum WidgetMarketClient {
             let dollar = price(from: current["price_dollar_rl"])
 
             return [
-                gold.map { WidgetQuote(title: "Gold", icon: "circle.hexagongrid.fill", value: compact($0)) },
-                dollar.map { WidgetQuote(title: "USD", icon: "dollarsign.circle.fill", value: compact($0)) }
+                gold.map { WidgetQuote(title: goldTitle, icon: "circle.hexagongrid.fill", value: compact($0)) },
+                dollar.map { WidgetQuote(title: usdTitle, icon: "dollarsign.circle.fill", value: compact($0)) }
             ].compactMap { $0 }
         } catch {
             return []
@@ -145,11 +155,46 @@ enum WidgetMarketClient {
 
     private static func compact(_ value: Double) -> String {
         let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.locale = Locale(identifier: usesPersian ? "fa_IR" : "en_US_POSIX")
         formatter.numberStyle = .decimal
-        formatter.maximumFractionDigits = 2
-        if value >= 1_000_000 { return "\(formatter.string(from: (value / 1_000_000) as NSNumber) ?? "—")M" }
-        if value >= 1_000 { return "\(formatter.string(from: (value / 1_000) as NSNumber) ?? "—")K" }
+        formatter.maximumFractionDigits = 3
+        if value >= 1_000_000 {
+            let suffix = usesPersian ? "م" : "M"
+            return "\(formatter.string(from: (value / 1_000_000) as NSNumber) ?? "—")\(suffix)"
+        }
+        if value >= 1_000 {
+            let suffix = usesPersian ? "ه" : "K"
+            return "\(formatter.string(from: (value / 1_000) as NSNumber) ?? "—")\(suffix)"
+        }
         return formatter.string(from: value as NSNumber) ?? "—"
+    }
+
+    static var goldTitle: String { usesPersian ? "طلا" : "Gold" }
+    static var usdTitle: String { usesPersian ? "دلار" : "USD" }
+    static var offlineTitle: String { usesPersian ? "آفلاین" : "Offline" }
+    static var offlineDetail: String { usesPersian ? "نرخ ذخیره‌شده نداریم" : "No saved rate" }
+    private static var usesPersian: Bool {
+        SharedWidgetPreferences.language == "fa" || (SharedWidgetPreferences.language == nil && Locale.preferredLanguages.first?.lowercased().hasPrefix("fa") == true)
+    }
+}
+
+private enum SharedWidgetPreferences {
+    private static let accessGroup = "V43P5A89S8.com.arshia.goldlens.shared"
+    private static let service = "com.arshia.goldlens.preferences"
+    private static let account = "appLanguage"
+
+    static var language: String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: accessGroup,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
     }
 }
