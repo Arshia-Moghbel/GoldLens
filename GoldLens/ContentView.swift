@@ -1,10 +1,12 @@
 import Charts
 import ActivityKit
 import Combine
+import CoreSpotlight
 import Foundation
 import Security
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 import UserNotifications
 import WidgetKit
 
@@ -25,6 +27,7 @@ struct ContentView: View {
     @StateObject private var marketStore = MarketStore()
     @State private var selectedTab = AppTab.market
     @State private var selectedAsset = MarketAsset.gold
+    @State private var showBugReport = false
     private let isRunningInPreview = ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
 
     var body: some View {
@@ -79,6 +82,13 @@ struct ContentView: View {
             guard let action = notification.object as? GoldLensQuickAction else { return }
             applyQuickAction(action)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .goldLensReportBugRequested)) { _ in
+            showBugReport = true
+        }
+        .background(ShakeDetector { showBugReport = true })
+        .sheet(isPresented: $showBugReport) {
+            BugReportView()
+        }
     }
 
     private var language: AppLanguage { AppLanguage(rawValue: appLanguage) ?? .persian }
@@ -120,6 +130,10 @@ struct ContentView: View {
 }
 
 private enum AppTab: Hashable { case market, portfolio, settings }
+
+extension Notification.Name {
+    static let goldLensReportBugRequested = Notification.Name("goldLensReportBugRequested")
+}
 
 private struct MarketDashboardView: View {
     @Binding var notificationsEnabled: Bool
@@ -504,6 +518,9 @@ private struct PortfolioView: View {
                     .padding(.vertical, 6)
                 }
                 Section(appText("موجودی شما", "Your holdings")) {
+                    Text(appText("برای ویرایش، روی مقدار هر دارایی بزنید و عدد جدید را وارد کنید.", "Tap an amount to edit it, then enter the new value."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                     HStack { Label(appText("طلای ۱۸ عیار", "18K gold"), systemImage: "circle.hexagongrid.fill").foregroundStyle(.orange); Spacer(); TextField(appText("گرم", "Grams"), value: $goldGrams, format: .number).multilineTextAlignment(.trailing).keyboardType(.decimalPad).focused($focusedField, equals: .gold); Text(appText("گرم", "g")).foregroundStyle(.secondary) }
                     HStack { Label(appText("دلار", "US dollar"), systemImage: "dollarsign.circle.fill").foregroundStyle(.blue); Spacer(); TextField(appText("تعداد", "Amount"), value: $dollars, format: .number).multilineTextAlignment(.trailing).keyboardType(.decimalPad).focused($focusedField, equals: .dollar); Text(appText("دلار", "USD")).foregroundStyle(.secondary) }
                 }
@@ -535,6 +552,84 @@ private enum PortfolioField: Hashable { case gold, dollar }
 
 private func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+}
+
+/// Receives the system shake gesture without installing a global window subclass.
+/// The view is visually empty and does not interfere with touch handling.
+private struct ShakeDetector: UIViewControllerRepresentable {
+    let onShake: () -> Void
+
+    func makeUIViewController(context: Context) -> ShakeViewController {
+        let controller = ShakeViewController()
+        controller.onShake = onShake
+        return controller
+    }
+
+    func updateUIViewController(_ uiViewController: ShakeViewController, context: Context) {
+        uiViewController.onShake = onShake
+    }
+}
+
+private final class ShakeViewController: UIViewController {
+    var onShake: (() -> Void)?
+
+    override var canBecomeFirstResponder: Bool { true }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        becomeFirstResponder()
+    }
+
+    override func motionEnded(_ motion: UIEvent.EventSubtype, with event: UIEvent?) {
+        super.motionEnded(motion, with: event)
+        guard motion == .motionShake else { return }
+        onShake?()
+    }
+}
+
+private struct BugReportView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var details = ""
+
+    private var report: String {
+        let language = appUsesEnglish ? "English" : "Persian"
+        let device = UIDevice.current.model
+        return """
+        GoldLens bug report
+        App language: \(language)
+        Device: \(device)
+        iOS: \(UIDevice.current.systemVersion)
+
+        Details:
+        \(details.isEmpty ? "(none provided)" : details)
+        """
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section(appText("شرح مشکل", "What happened?")) {
+                    TextEditor(text: $details)
+                        .frame(minHeight: 150)
+                    Text(appText("اطلاعات حساس یا مالی را در گزارش وارد نکنید.", "Do not include financial or sensitive information."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    ShareLink(item: report) {
+                        Label(appText("اشتراک‌گذاری گزارش", "Share report"), systemImage: "square.and.arrow.up")
+                    }
+                }
+            }
+            .navigationTitle(appText("گزارش مشکل", "Report a problem"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button { dismiss() } label: { Image(systemName: "xmark") }
+                        .accessibilityLabel(appText("بستن", "Close"))
+                }
+            }
+        }
+    }
 }
 
 private struct SettingsView: View {
@@ -593,6 +688,16 @@ private struct SettingsView: View {
                 Section(appText("درباره تحلیل", "About analysis")) {
                     Text(appText("روند و نوسان از ۳۰ قیمت بسته‌شدن روزانهٔ منبع بازار محاسبه می‌شوند. هیچ مدلی نمی‌تواند آیندهٔ قیمت را قطعی پیش‌بینی کند.", "Trend and volatility are calculated from the market source's 30 daily closing prices. No model can predict future prices with certainty."))
                         .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section(appText("بازخورد", "Feedback")) {
+                    Button {
+                        NotificationCenter.default.post(name: .goldLensReportBugRequested, object: nil)
+                    } label: {
+                        Label(appText("گزارش مشکل", "Report a problem"), systemImage: "ladybug")
+                    }
+                    Text(appText("با تکان‌دادن گوشی نیز همین فرم باز می‌شود. گزارش فقط پس از اشتراک‌گذاری شما ارسال می‌شود.", "Shaking the phone also opens this form. Nothing is sent until you choose to share it."))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
             }
             .navigationTitle(appText("تنظیمات", "Settings"))
@@ -842,6 +947,7 @@ private enum SharedWidgetPreferences {
     private static let accessGroup = "V43P5A89S8.com.arshia.goldlens.shared"
     private static let service = "com.arshia.goldlens.preferences"
     private static let account = "appLanguage"
+    private static let widgetRatesAccount = "widgetRates"
 
     static func saveLanguage(_ language: String) {
         let query: [String: Any] = [
@@ -853,6 +959,24 @@ private enum SharedWidgetPreferences {
         SecItemDelete(query as CFDictionary)
         var item = query
         item[kSecValueData as String] = Data(language.utf8)
+        SecItemAdd(item as CFDictionary, nil)
+    }
+
+    static func saveWidgetRates(gold: String, dollar: String) {
+        guard let data = try? JSONEncoder().encode(["gold": gold, "dollar": dollar]) else { return }
+        save(data, account: widgetRatesAccount)
+    }
+
+    private static func save(_ data: Data, account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecAttrAccessGroup as String: accessGroup
+        ]
+        SecItemDelete(query as CFDictionary)
+        var item = query
+        item[kSecValueData as String] = data
         SecItemAdd(item as CFDictionary, nil)
     }
 }
@@ -1184,6 +1308,11 @@ private final class MarketStore: ObservableObject {
             changes[asset.rawValue] = snapshot.change
         }
         OfflineMarketCache.save(prices: prices, changes: changes, updatedAt: lastUpdated)
+        SharedWidgetPreferences.saveWidgetRates(
+            gold: snapshot(for: .gold).price,
+            dollar: snapshot(for: .dollar).price
+        )
+        SpotlightIndexer.index(snapshots: snapshots)
         WidgetCenter.shared.reloadAllTimelines()
     }
 
@@ -1415,6 +1544,27 @@ private enum MarketDataClient {
             changePercent: quote.changePercent,
             history: quote.history.compactMap(toman)
         )
+    }
+}
+
+private enum SpotlightIndexer {
+    static func index(snapshots: [MarketAsset: MarketSnapshot]) {
+        let items = MarketAsset.allCases.compactMap { asset -> CSSearchableItem? in
+            guard let snapshot = snapshots[asset] else { return nil }
+            let attributes = CSSearchableItemAttributeSet(contentType: .text)
+            attributes.title = asset.displayName
+            attributes.contentDescription = appText(
+                "نرخ: \(snapshot.price) تومان — تغییر: \(snapshot.changeText)",
+                "Rate: \(snapshot.price) toman — change: \(snapshot.changeText)"
+            )
+            attributes.keywords = [asset.title, asset.displayName, "GoldLens", "TGJU"]
+            return CSSearchableItem(
+                uniqueIdentifier: "arshia.goldlens.rate.\(asset.rawValue)",
+                domainIdentifier: "arshia.goldlens.rates",
+                attributeSet: attributes
+            )
+        }
+        CSSearchableIndex.default().indexSearchableItems(items) { _ in }
     }
 }
 

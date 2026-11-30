@@ -18,7 +18,8 @@ struct Provider: AppIntentTimelineProvider {
     }
 
     private func makeEntry(configuration: ConfigurationAppIntent) async -> SimpleEntry {
-        SimpleEntry(date: .now, configuration: configuration, quotes: await WidgetMarketClient.fetchQuotes())
+        let result = await WidgetMarketClient.fetchQuotes()
+        return SimpleEntry(date: .now, configuration: configuration, quotes: result.quotes, isOffline: result.isOffline)
     }
 }
 
@@ -26,6 +27,7 @@ struct SimpleEntry: TimelineEntry {
     let date: Date
     let configuration: ConfigurationAppIntent
     let quotes: [WidgetQuote]
+    let isOffline: Bool
 
     static let placeholder = SimpleEntry(
         date: .now,
@@ -33,7 +35,8 @@ struct SimpleEntry: TimelineEntry {
         quotes: [
             WidgetQuote(title: WidgetMarketClient.goldTitle, icon: "circle.hexagongrid.fill", value: "—"),
             WidgetQuote(title: WidgetMarketClient.usdTitle, icon: "dollarsign.circle.fill", value: "—")
-        ]
+        ],
+        isOffline: false
     )
 }
 
@@ -50,7 +53,7 @@ struct GoldLensWidgetsEntryView: View {
                 }
                     .font(.headline)
                 Spacer()
-                Text(entry.date, style: .time)
+                Text(entry.isOffline ? WidgetMarketClient.offlineTitle : entry.date.formatted(date: .omitted, time: .shortened))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
@@ -89,6 +92,7 @@ struct GoldLensWidgetsEntryView: View {
         }
         .containerBackground(.fill.tertiary, for: .widget)
         .widgetURL(URL(string: "goldlens://market"))
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
 
@@ -113,8 +117,10 @@ struct WidgetQuote: Identifiable {
 }
 
 enum WidgetMarketClient {
-    static func fetchQuotes() async -> [WidgetQuote] {
-        guard let url = URL(string: "https://call.tgju.org/ajax.json") else { return [] }
+    struct Result { let quotes: [WidgetQuote]; let isOffline: Bool }
+
+    static func fetchQuotes() async -> Result {
+        guard let url = URL(string: "https://call.tgju.org/ajax.json") else { return savedResult() }
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
         request.setValue("GoldLens/1.0", forHTTPHeaderField: "User-Agent")
@@ -122,20 +128,30 @@ enum WidgetMarketClient {
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
             guard let response = response as? HTTPURLResponse, 200..<300 ~= response.statusCode,
-                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return savedResult() }
             let current = root["current"] as? [String: Any] ?? root
             // TGJU returns each quote as an object (for example, geram18.p),
             // not a raw number. Reading p prevents an empty widget timeline.
             let gold = price(from: current["geram18"])
             let dollar = price(from: current["price_dollar_rl"])
 
-            return [
+            let quotes = [
                 gold.map { WidgetQuote(title: goldTitle, icon: "circle.hexagongrid.fill", value: compact($0)) },
                 dollar.map { WidgetQuote(title: usdTitle, icon: "dollarsign.circle.fill", value: compact($0)) }
             ].compactMap { $0 }
+            return quotes.isEmpty ? savedResult() : Result(quotes: quotes, isOffline: false)
         } catch {
-            return []
+            return savedResult()
         }
+    }
+
+    private static func savedResult() -> Result {
+        guard let rates = SharedWidgetPreferences.widgetRates else { return Result(quotes: [], isOffline: true) }
+        let quotes = [
+            rates["gold"].map { WidgetQuote(title: goldTitle, icon: "circle.hexagongrid.fill", value: $0) },
+            rates["dollar"].map { WidgetQuote(title: usdTitle, icon: "dollarsign.circle.fill", value: $0) }
+        ].compactMap { $0 }
+        return Result(quotes: quotes, isOffline: true)
     }
 
     private static func price(from input: Any?) -> Double? {
@@ -182,8 +198,23 @@ private enum SharedWidgetPreferences {
     private static let accessGroup = "V43P5A89S8.com.arshia.goldlens.shared"
     private static let service = "com.arshia.goldlens.preferences"
     private static let account = "appLanguage"
+    private static let widgetRatesAccount = "widgetRates"
 
     static var language: String? {
+        stringValue(for: account)
+    }
+
+    static var widgetRates: [String: String]? {
+        guard let data = dataValue(for: widgetRatesAccount) else { return nil }
+        return try? JSONDecoder().decode([String: String].self, from: data)
+    }
+
+    private static func stringValue(for account: String) -> String? {
+        guard let data = dataValue(for: account) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func dataValue(for account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -195,6 +226,6 @@ private enum SharedWidgetPreferences {
         var result: CFTypeRef?
         guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
+        return data
     }
 }
